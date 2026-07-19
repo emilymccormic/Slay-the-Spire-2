@@ -1,0 +1,23 @@
+version: 2
+
+sources:
+  - name: fivetran_google_sheets
+    database: PC_FIVETRAN_DB
+    schema: GOOGLE_SHEETS
+    description: "Raw Slay the Spire 2 Google Sheets tables loaded through Fivetran."
+
+    tables:
+      - name: STS_2_FACT_CARD
+        description: "Raw card detail table."
+
+      - name: STS_2_DIM_CHARACTER
+        description: "Character lookup table."
+
+      - name: STS_2_DIM_CARD_TYPE
+        description: "Card type lookup table."
+
+      - name: STS_2_DIM_CARD_STAT
+        description: "Card stats lookup table."
+
+      - name: STS_2_DIM_CARD_EFFECT
+        description: "Card effects lookup table."

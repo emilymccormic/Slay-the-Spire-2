@@ -1,0 +1,215 @@
+name: dbt build and compiled SQL artifacts
+
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "models/**"
+      - "macros/**"
+      - "snapshots/**"
+      - "tests/**"
+      - "dbt_project.yml"
+      - "packages.yml"
+      - ".github/workflows/dbt-build-and-sql-artifacts.yml"
+
+  push:
+    branches:
+      - main
+    paths:
+      - "models/**"
+      - "macros/**"
+      - "snapshots/**"
+      - "tests/**"
+      - "dbt_project.yml"
+      - "packages.yml"
+      - ".github/workflows/dbt-build-and-sql-artifacts.yml"
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: dbt-build-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dbt-build:
+    name: Compile and build dbt project
+    runs-on: ubuntu-latest
+
+    env:
+      DBT_PROFILES_DIR: ./
+      SNOWFLAKE_ACCOUNT: ${{ secrets.SNOWFLAKE_ACCOUNT }}
+      SNOWFLAKE_USER: ${{ secrets.SNOWFLAKE_USER }}
+      SNOWFLAKE_PASSWORD: ${{ secrets.SNOWFLAKE_PASSWORD }}
+      SNOWFLAKE_ROLE: ${{ secrets.SNOWFLAKE_ROLE }}
+      SNOWFLAKE_WAREHOUSE: ${{ secrets.SNOWFLAKE_WAREHOUSE }}
+      SNOWFLAKE_DATABASE: ${{ secrets.SNOWFLAKE_DATABASE }}
+      SNOWFLAKE_SCHEMA: ${{ secrets.SNOWFLAKE_SCHEMA }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Install dbt Core and Snowflake adapter
+        run: |
+          python -m pip install --upgrade pip setuptools wheel
+          python -m pip install "dbt-core==1.12.0" "dbt-snowflake==1.12.0"
+          dbt --version
+
+      - name: Create dbt profiles.yml
+        run: |
+          cat > profiles.yml << 'EOF'
+          slay_the_spire_analytics:
+            target: prod
+            outputs:
+              prod:
+                type: snowflake
+                account: "{{ env_var('SNOWFLAKE_ACCOUNT') }}"
+                user: "{{ env_var('SNOWFLAKE_USER') }}"
+                password: "{{ env_var('SNOWFLAKE_PASSWORD') }}"
+                role: "{{ env_var('SNOWFLAKE_ROLE') }}"
+                warehouse: "{{ env_var('SNOWFLAKE_WAREHOUSE') }}"
+                database: "{{ env_var('SNOWFLAKE_DATABASE') }}"
+                schema: "{{ env_var('SNOWFLAKE_SCHEMA') }}"
+                threads: 4
+                client_session_keep_alive: false
+          EOF
+
+      - name: Validate generated profile without printing password
+        run: |
+          python - << 'PY'
+          import yaml
+          for file_name in ["dbt_project.yml", "profiles.yml"]:
+              print(f"Validating {file_name}")
+              with open(file_name) as f:
+                  yaml.safe_load(f)
+              print(f"{file_name} is valid YAML")
+          PY
+          echo "Profile created at: $DBT_PROFILES_DIR/profiles.yml"
+          sed -E 's/(password: ).*/\1"***"/' profiles.yml
+
+      - name: Install dbt package dependencies
+        run: dbt deps --debug
+
+      - name: Validate dbt connection
+        run: dbt debug --debug
+
+      - name: Compile dbt SQL
+        run: dbt compile --debug
+
+      - name: Build dbt models and tests
+        run: dbt build --debug
+
+      - name: Create compiled SQL review bundle
+        if: always()
+        run: |
+          mkdir -p dbt_artifacts_for_review
+
+          if [ -d "target/compiled" ]; then
+            cp -R target/compiled dbt_artifacts_for_review/compiled
+          fi
+
+          if [ -d "target/run" ]; then
+            cp -R target/run dbt_artifacts_for_review/run
+          fi
+
+          if [ -f "target/manifest.json" ]; then
+            cp target/manifest.json dbt_artifacts_for_review/manifest.json
+          fi
+
+          if [ -f "target/run_results.json" ]; then
+            cp target/run_results.json dbt_artifacts_for_review/run_results.json
+          fi
+
+          if [ -f "logs/dbt.log" ]; then
+            mkdir -p dbt_artifacts_for_review/logs
+            cp logs/dbt.log dbt_artifacts_for_review/logs/dbt.log
+          fi
+
+          echo "Compiled SQL files:"
+          find dbt_artifacts_for_review -type f | sort
+
+      - name: Upload compiled dbt SQL artifacts
+        if: always()
+        id: upload_compiled_sql
+        uses: actions/upload-artifact@v7
+        with:
+          name: dbt-compiled-sql-${{ github.run_id }}
+          path: dbt_artifacts_for_review/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build PR SQL preview
+        if: github.event_name == 'pull_request' && always()
+        run: |
+          mkdir -p pr_comment
+
+          {
+            echo "## dbt compiled SQL review"
+            echo ""
+            echo "**Workflow status:** ${{ job.status }}"
+            echo ""
+            echo "**Artifact:** ${{ steps.upload_compiled_sql.outputs.artifact-url }}"
+            echo ""
+            echo "Download the artifact above to review the full compiled SQL from:"
+            echo ""
+            echo "- \`target/compiled/\`"
+            echo "- \`target/run/\`"
+            echo "- \`target/manifest.json\`"
+            echo "- \`target/run_results.json\`"
+            echo "- \`logs/dbt.log\`"
+            echo ""
+            echo "### Compiled SQL files included"
+            echo ""
+            echo '```text'
+            find dbt_artifacts_for_review/compiled -type f -name "*.sql" 2>/dev/null | sort || true
+            echo '```'
+            echo ""
+            echo "### Preview: stg_card_detail compiled SQL"
+            echo ""
+            echo '```sql'
+            STG_FILE=$(find dbt_artifacts_for_review/compiled -type f -name "stg_card_detail.sql" | head -n 1 || true)
+            if [ -n "$STG_FILE" ]; then
+              sed -n '1,120p' "$STG_FILE"
+            else
+              echo "-- stg_card_detail.sql was not found in target/compiled"
+            fi
+            echo '```'
+            echo ""
+            echo "### Preview: dim_card_detail compiled SQL"
+            echo ""
+            echo '```sql'
+            DIM_FILE=$(find dbt_artifacts_for_review/compiled -type f -name "dim_card_detail.sql" | head -n 1 || true)
+            if [ -n "$DIM_FILE" ]; then
+              sed -n '1,120p' "$DIM_FILE"
+            else
+              echo "-- dim_card_detail.sql was not found in target/compiled"
+            fi
+            echo '```'
+          } > pr_comment/body.md
+
+      - name: Comment compiled SQL artifact on PR
+        if: github.event_name == 'pull_request' && always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('pr_comment/body.md', 'utf8');
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body
+            });
